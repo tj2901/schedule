@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>직원 근무표</title>
+<style>
+  :root { color-scheme: light; font-family: system-ui, sans-serif; color: #162e2a; background: #f2f5f2; }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  header { background: #123930; color: #fff; padding: 36px max(24px, calc((100% - 1120px)/2)); }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(28px, 4vw, 40px); letter-spacing: -.06em; }
+  header p { margin-top: 9px; color: #d0e2da; }
+  main { max-width: 1168px; margin: auto; padding: 24px; }
+  .card { background: #fff; border: 1px solid #dbe5df; border-radius: 16px; padding: 20px; }
+  .toolbar, .week-controls, .form-row, .chips { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .toolbar { justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+  h2 { font-size: 19px; letter-spacing: -.035em; }
+  button, input, select { font: inherit; font-size: 14px; color: inherit; border: 1px solid #cbdad1; border-radius: 8px; background: #fff; min-height: 40px; }
+  button, input { padding: 7px 11px; }
+  button, select { cursor: pointer; }
+  button:hover { background: #e8f1eb; }
+  button:focus-visible, input:focus-visible, select:focus-visible, .table-scroll:focus-visible { outline: 2px solid #267856; outline-offset: 2px; }
+  .primary { background: #1e6049; color: #fff; border-color: #1e6049; }
+  .primary:hover { background: #174a39; }
+  .table-scroll { overflow-x: auto; border: 1px solid #e0e9e3; border-radius: 10px; }
+  table { width: 100%; min-width: 800px; border-collapse: collapse; table-layout: fixed; text-align: center; }
+  td, th { padding: 9px 8px; border-bottom: 1px solid #e5ece7; }
+  tr:last-child td, tbody tr:last-child th { border-bottom: 0; }
+  thead { background: #ecf3ee; font-size: 13px; }
+  thead span { display: block; margin-top: 3px; font-weight: 400; }
+  th:first-child { width: 128px; position: sticky; left: 0; background: #fff; overflow-wrap: anywhere; }
+  thead th:first-child { background: #ecf3ee; z-index: 1; }
+  .weekend { color: #8d392e; }
+  .today { background: #e0efe3; }
+  select { width: 100%; padding: 5px; background: #f6f8f6; }
+  select.assigned { background: #e2f0e7; border-color: #bad7c5; font-weight: 600; }
+  .empty { padding: 28px 16px; color: #496057; }
+  .settings { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px; }
+  .form-row { margin-top: 12px; }
+  .form-row input { flex: 1; min-width: 120px; }
+  .chips { list-style: none; padding: 0; margin: 12px 0 0; }
+  .chips li { display: flex; gap: 5px; align-items: center; max-width: 100%; padding-left: 10px; background: #edf4ef; border-radius: 8px; overflow-wrap: anywhere; }
+  .chips button { min-height: 36px; border: 0; background: transparent; }
+  #status { margin-top: 12px; color: #405b4f; font-size: 14px; min-height: 1.4em; }
+  @media (max-width: 620px) {
+    header { padding: 24px 16px; }
+    main { padding: 16px; }
+    .card { padding: 14px; }
+    .settings { grid-template-columns: 1fr; }
+    th:first-child { width: 96px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>직원 근무표</h1>
+  <p>요일별 근무를 배정하고 주간 근무표를 CSV로 내려받으세요.</p>
+</header>
+<main>
+  <section class="card" aria-labelledby="week-title">
+    <div class="toolbar">
+      <h2 id="week-title"></h2>
+      <div class="week-controls">
+        <button type="button" id="previous">이전 주</button>
+        <button type="button" id="today">이번 주</button>
+        <button type="button" id="next">다음 주</button>
+        <button type="button" id="export" class="primary">CSV 다운로드</button>
+      </div>
+    </div>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="주간 근무표">
+      <table aria-labelledby="week-title">
+        <thead id="days"></thead>
+        <tbody id="schedule"></tbody>
+      </table>
+    </div>
+    <p id="status" role="status">입력한 내용은 이 브라우저에 자동 저장됩니다.</p>
+  </section>
+  <div class="settings">
+    <section class="card" aria-labelledby="employee-title">
+      <h2 id="employee-title">직원</h2>
+      <form id="employee-form" class="form-row">
+        <input id="employee-name" aria-label="직원 이름" placeholder="직원 이름" maxlength="40" required>
+        <button class="primary">직원 추가</button>
+      </form>
+      <ul id="employee-list" class="chips"></ul>
+    </section>
+    <section class="card" aria-labelledby="shift-title">
+      <h2 id="shift-title">근무 유형</h2>
+      <form id="shift-form" class="form-row">
+        <input id="shift-name" aria-label="근무 유형 이름" placeholder="예. 오전 09:00–13:00" maxlength="40" required>
+        <button class="primary">유형 추가</button>
+      </form>
+      <ul id="shift-list" class="chips"></ul>
+    </section>
+  </div>
+</main>
+<script>
+  const storageKey = 'staff-schedule-v1';
+  const weekdays = ['월', '화', '수', '목', '금', '토', '일'];
+  const byId = id => document.getElementById(id);
+  let state = {
+    employees: [],
+    shifts: [
+      { id: 'day', name: '주간' },
+      { id: 'night', name: '야간' },
+      { id: 'off', name: '휴무' }
+    ],
+    assignments: {}
+  };
+
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey));
+    if (saved && Array.isArray(saved.employees) && Array.isArray(saved.shifts) && saved.assignments) {
+      state = saved;
+    }
+  } catch {
+    byId('status').textContent = '이 브라우저의 저장 데이터를 읽을 수 없습니다.';
+  }
+
+  function save() {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(state));
+      byId('status').textContent = '이 브라우저에 저장했습니다.';
+    } catch {
+      byId('status').textContent = '브라우저에 저장할 수 없습니다. 페이지를 닫기 전에 CSV로 내려받으세요.';
+    }
+  }
+
+  function addDays(date, count) {
+    const result = new Date(date);
+    result.setDate(result.getDate() + count);
+    return result;
+  }
+
+  function monday(date) {
+    return addDays(date, -((date.getDay() + 6) % 7));
+  }
+
+  function dateKey(date) {
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return [date.getFullYear(), month, day].join('-');
+  }
+
+  function shortDate(date) {
+    return (date.getMonth() + 1) + '월 ' + date.getDate() + '일';
+  }
+
+  function element(tag, label) {
+    const node = document.createElement(tag);
+    if (label !== undefined) node.textContent = label;
+    return node;
+  }
+
+  let week = monday(new Date());
+
+  function currentDates() {
+    return weekdays.map((_, index) => addDays(week, index));
+  }
+
+  function columnHeader(label) {
+    const cell = element('th', label);
+    cell.scope = 'col';
+    return cell;
+  }
+
+  function renderTable() {
+    const dates = currentDates();
+    const end = dates[6];
+    const endYear = end.getFullYear() === week.getFullYear() ? '' : end.getFullYear() + '년 ';
+    byId('week-title').textContent = week.getFullYear() + '년 ' + shortDate(week) + ' ~ ' + endYear + shortDate(end);
+
+    const header = element('tr');
+    header.append(columnHeader('직원'));
+    for (const [index, date] of dates.entries()) {
+      const cell = columnHeader(weekdays[index]);
+      cell.append(element('span', shortDate(date)));
+      cell.classList.toggle('weekend', index >= 5);
+      cell.classList.toggle('today', dateKey(date) === dateKey(new Date()));
+      header.append(cell);
+    }
+    byId('days').replaceChildren(header);
+    byId('export').disabled = state.employees.length === 0;
+
+    const body = byId('schedule');
+    body.replaceChildren();
+    if (!state.employees.length) {
+      const cell = element('td', '아래에서 직원을 추가하면 근무를 배정할 수 있어요.');
+      cell.colSpan = 8;
+      cell.className = 'empty';
+      const row = element('tr');
+      row.append(cell);
+      body.append(row);
+      return;
+    }
+
+    for (const employee of state.employees) {
+      const row = element('tr');
+      const name = element('th', employee.name);
+      name.scope = 'row';
+      row.append(name);
+      for (const date of dates) {
+        const key = employee.id + '/' + dateKey(date);
+        const select = element('select');
+        select.setAttribute('aria-label', employee.name + ' ' + dateKey(date) + ' 근무');
+        select.add(new Option('미배정', ''));
+        for (const shift of state.shifts) {
+          select.add(new Option(shift.name, shift.id));
+        }
+        select.value = state.assignments[key] || '';
+        select.classList.toggle('assigned', Boolean(select.value));
+        select.addEventListener('change', () => {
+          if (select.value) state.assignments[key] = select.value;
+          else delete state.assignments[key];
+          select.classList.toggle('assigned', Boolean(select.value));
+          save();
+        });
+        const cell = element('td');
+        cell.append(select);
+        row.append(cell);
+      }
+      body.append(row);
+    }
+  }
+
+  function setupList(kind, field, label, isReferenced) {
+    const form = byId(kind + '-form');
+    const input = byId(kind + '-name');
+    const list = byId(kind + '-list');
+
+    function renderList() {
+      list.replaceChildren();
+      for (const item of state[field]) {
+        const chip = element('li', item.name);
+        const remove = element('button', '×');
+        remove.type = 'button';
+        remove.setAttribute('aria-label', item.name + ' 삭제');
+        remove.addEventListener('click', () => {
+          if (isReferenced(item.id) && !window.confirm('“' + item.name + '” 및 이 항목의 모든 주차 배정을 삭제할까요?')) return;
+          state[field] = state[field].filter(entry => entry.id !== item.id);
+          for (const [key, shiftId] of Object.entries(state.assignments)) {
+            const belongsToItem = kind === 'employee' ? key.startsWith(item.id + '/') : shiftId === item.id;
+            if (belongsToItem) delete state.assignments[key];
+          }
+          save();
+          renderList();
+          renderTable();
+          input.focus();
+        });
+        chip.append(remove);
+        list.append(chip);
+      }
+    }
+
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const name = input.value.trim();
+      if (!name || state[field].some(item => item.name === name)) {
+        input.setCustomValidity(name ? '이미 등록된 ' + label + '입니다.' : label + ' 이름을 입력하세요.');
+        input.reportValidity();
+        return;
+      }
+      const id = globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2);
+      state[field].push({ id, name });
+      input.value = '';
+      save();
+      renderList();
+      renderTable();
+      input.focus();
+    });
+    input.addEventListener('input', () => input.setCustomValidity(''));
+    renderList();
+  }
+
+  function csvCell(value) {
+    const safe = /^[\s]*[=+\-@＝＋－＠]/u.test(value) ? "'" + value : value;
+    return '"' + safe.replaceAll('"', '""') + '"';
+  }
+
+  byId('export').addEventListener('click', () => {
+    const dates = currentDates();
+    const names = new Map(state.shifts.map(shift => [shift.id, shift.name]));
+    const rows = [['직원', ...dates.map((date, index) => dateKey(date) + ' (' + weekdays[index] + ')')]];
+    for (const employee of state.employees) {
+      rows.push([employee.name, ...dates.map(date => names.get(state.assignments[employee.id + '/' + dateKey(date)]) || '')]);
+    }
+    const csv = '\uFEFF' + rows.map(row => row.map(csvCell).join(',')).join('\r\n');
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    const link = element('a');
+    link.href = url;
+    link.download = '근무표-' + dateKey(week) + '.csv';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  byId('previous').addEventListener('click', () => { week = addDays(week, -7); renderTable(); });
+  byId('next').addEventListener('click', () => { week = addDays(week, 7); renderTable(); });
+  byId('today').addEventListener('click', () => { week = monday(new Date()); renderTable(); });
+
+  setupList('employee', 'employees', '직원', id => Object.keys(state.assignments).some(key => key.startsWith(id + '/')));
+  setupList('shift', 'shifts', '근무 유형', id => Object.values(state.assignments).includes(id));
+  renderTable();
+</script>
+</body>
+</html>
