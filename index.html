@@ -14,6 +14,10 @@
   header p { margin-top: 9px; color: #d0e2da; }
   main { max-width: 1168px; margin: auto; padding: 24px; }
   .card { background: #fff; border: 1px solid #dbe5df; border-radius: 16px; padding: 20px; }
+  [hidden] { display: none !important; }
+  .account { margin-bottom: 16px; }
+  .account p { margin-top: 8px; }
+  button:disabled { opacity: .65; cursor: default; }
   .toolbar, .week-controls, .form-row, .chips { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .toolbar { justify-content: space-between; gap: 16px; margin-bottom: 16px; }
   h2 { font-size: 19px; letter-spacing: -.035em; }
@@ -59,6 +63,21 @@
   <p>요일별 근무를 배정하고 주간 근무표를 CSV로 내려받으세요.</p>
 </header>
 <main>
+  <section class="card account" aria-labelledby="account-title">
+    <h2 id="account-title">근무표 계정</h2>
+    <form id="login" class="form-row" hidden>
+      <input type="email" name="email" aria-label="이메일" placeholder="이메일" autocomplete="username" required>
+      <input type="password" name="password" aria-label="비밀번호" placeholder="비밀번호" autocomplete="current-password" required>
+      <button class="primary">로그인</button>
+    </form>
+    <div id="account-controls" class="form-row" hidden>
+      <button type="button" id="refresh">최신 근무표 불러오기</button>
+      <button type="button" id="migrate" hidden>이 브라우저의 기존 근무표 가져오기</button>
+      <button type="button" id="logout">로그아웃</button>
+    </div>
+    <p id="account-status" role="status">계정 연결을 확인하고 있습니다.</p>
+  </section>
+  <div id="workspace" hidden>
   <section class="card" aria-labelledby="week-title">
     <div class="toolbar">
       <h2 id="week-title"></h2>
@@ -75,7 +94,7 @@
         <tbody id="schedule"></tbody>
       </table>
     </div>
-    <p id="status" role="status">입력한 내용은 이 브라우저에 자동 저장됩니다.</p>
+    <p id="status" role="status">로그인 전에는 입력한 내용이 이 브라우저에 저장됩니다.</p>
   </section>
   <div class="settings">
     <section class="card" aria-labelledby="employee-title">
@@ -95,38 +114,223 @@
       <ul id="shift-list" class="chips"></ul>
     </section>
   </div>
+  </div>
 </main>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0"></script>
 <script>
   const storageKey = 'staff-schedule-v1';
   const weekdays = ['월', '화', '수', '목', '금', '토', '일'];
   const byId = id => document.getElementById(id);
-  let state = {
-    employees: [],
-    shifts: [
-      { id: 'day', name: '주간' },
-      { id: 'night', name: '야간' },
-      { id: 'off', name: '휴무' }
-    ],
-    assignments: {}
-  };
+  // Supabase Project URL과 Publishable Key를 입력하세요.
+  const PROJECT_URL = 'https://fpqkckjpvotlelkrzeks.supabase.co';
+  const PUBLISHABLE_KEY = 'sb_publishable_tALcR_rnYfCzIPOg4y_OSw_1TRtcFo8';
 
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey));
-    if (saved && Array.isArray(saved.employees) && Array.isArray(saved.shifts) && saved.assignments) {
-      state = saved;
-    }
-  } catch {
-    byId('status').textContent = '이 브라우저의 저장 데이터를 읽을 수 없습니다.';
+  function blankSchedule() {
+    return {
+      employees: [],
+      shifts: [
+        { id: 'day', name: '주간' },
+        { id: 'night', name: '야간' },
+        { id: 'off', name: '휴무' }
+      ],
+      assignments: {}
+    };
   }
 
-  function save() {
+  function readLegacySchedule() {
     try {
-      localStorage.setItem(storageKey, JSON.stringify(state));
-      byId('status').textContent = '이 브라우저에 저장했습니다.';
+      const saved = JSON.parse(localStorage.getItem(storageKey));
+      if (saved && Array.isArray(saved.employees) && Array.isArray(saved.shifts) && saved.assignments) {
+        return saved;
+      }
     } catch {
-      byId('status').textContent = '브라우저에 저장할 수 없습니다. 페이지를 닫기 전에 CSV로 내려받으세요.';
+      // 기존 브라우저 자료를 읽을 수 없는 경우 계정 자료를 계속 사용한다.
+    }
+    return null;
+  }
+
+  let legacy = readLegacySchedule();
+  let state = legacy ? structuredClone(legacy) : blankSchedule();
+  let localMode = true;
+  let client;
+  let ownerId;
+  let revision = null;
+  let busy = false;
+  let unsaved = false;
+  let ready = true;
+  const loginForm = byId('login');
+  const accountStatus = byId('account-status');
+
+  function updateControls() {
+    byId('workspace').hidden = !ready;
+    byId('account-controls').hidden = !ownerId;
+    loginForm.hidden = !client || Boolean(ownerId);
+    loginForm.querySelector('button').disabled = busy;
+    byId('migrate').hidden = localMode || !ready || !legacy || revision !== null || unsaved;
+    for (const input of document.querySelectorAll(
+      '#workspace form input, #workspace form button, .chips button, #schedule select'
+    )) {
+      input.disabled = busy || unsaved;
+    }
+    for (const id of ['refresh', 'migrate', 'logout']) byId(id).disabled = busy;
+  }
+
+  function showSchedule() {
+    renderLists.forEach(render => render());
+    renderTable();
+    updateControls();
+  }
+
+  async function loadSchedule({ initial = false } = {}) {
+    busy = true;
+    updateControls();
+    accountStatus.textContent = '근무표를 불러오고 있습니다.';
+    try {
+      const { data, error } = await client.from('staff_schedules')
+        .select('schedule, revision').eq('owner_id', ownerId).maybeSingle();
+      if (error) throw error;
+      state = data?.schedule || blankSchedule();
+      localMode = false;
+      revision = data?.revision ?? null;
+      unsaved = false;
+      ready = true;
+      accountStatus.textContent = '로그인되어 있습니다.';
+      byId('status').textContent = data
+        ? '계정에 저장된 근무표를 불러왔습니다.'
+        : '새 근무표를 작성할 수 있습니다.';
+    } catch {
+      if (initial) byId('status').textContent = '이 기기의 근무표를 사용하고 있습니다.';
+      accountStatus.textContent = '근무표를 불러오지 못했습니다. 최신 근무표 불러오기를 다시 눌러주세요.';
+    } finally {
+      busy = false;
+      showSchedule();
     }
   }
+
+  async function save() {
+    if (localMode) {
+      try {
+        localStorage.setItem(storageKey, JSON.stringify(state));
+        legacy = structuredClone(state);
+        byId('status').textContent = '이 브라우저에 저장했습니다.';
+      } catch {
+        byId('status').textContent = '브라우저에 저장할 수 없습니다. 페이지를 닫기 전에 CSV로 내려받으세요.';
+      }
+      return;
+    }
+    busy = true;
+    updateControls();
+    byId('status').textContent = '계정에 저장하고 있습니다.';
+    const nextRevision = (revision ?? 0) + 1;
+    try {
+      const table = client.from('staff_schedules');
+      const record = { schedule: state, revision: nextRevision };
+      const write = revision === null
+        ? table.insert({ owner_id: ownerId, ...record })
+        : table.update(record).eq('owner_id', ownerId).eq('revision', revision);
+      const { data, error } = await write.select('revision').maybeSingle();
+      if (error?.code === '23505' || (!error && !data)) {
+        unsaved = true;
+        byId('status').textContent = '다른 기기에서 먼저 저장했습니다. 현재 편집본은 CSV로 내려받고 최신 근무표를 불러올 수 있습니다.';
+      } else if (error) {
+        throw error;
+      } else {
+        revision = data.revision;
+        unsaved = false;
+        byId('status').textContent = '계정에 저장했습니다.';
+      }
+    } catch {
+      unsaved = true;
+      byId('status').textContent = '저장을 확인하지 못했습니다. 현재 편집본은 CSV로 내려받고 최신 근무표를 불러올 수 있습니다.';
+    } finally {
+      busy = false;
+      updateControls();
+    }
+  }
+
+  async function connect() {
+    if (!PROJECT_URL.startsWith('https://') || !PUBLISHABLE_KEY.startsWith('sb_publishable_')) {
+      accountStatus.textContent = 'Supabase Project URL과 Publishable Key를 연결해야 합니다.';
+      return;
+    }
+    if (!window.supabase) {
+      accountStatus.textContent = '로그인 기능을 불러오지 못했습니다. 페이지를 새로고침하세요.';
+      return;
+    }
+    try {
+      client = window.supabase.createClient(PROJECT_URL, PUBLISHABLE_KEY);
+      const { data } = await client.auth.getSession();
+      ownerId = data.session?.user.id;
+      if (ownerId) await loadSchedule({ initial: true });
+      else {
+        accountStatus.textContent = '다른 기기에서도 같은 계정으로 로그인하세요.';
+        updateControls();
+      }
+    } catch {
+      accountStatus.textContent = '계정에 연결할 수 없습니다. 페이지를 새로고침하세요.';
+    }
+  }
+
+  loginForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (busy) return;
+    busy = true;
+    const credentials = new FormData(loginForm);
+    const button = loginForm.querySelector('button');
+    button.disabled = true;
+    try {
+      const { data, error } = await client.auth.signInWithPassword({
+        email: credentials.get('email').trim(),
+        password: credentials.get('password')
+      });
+      if (error || !data.user) {
+        accountStatus.textContent = '로그인하지 못했습니다. 이메일과 비밀번호를 확인하세요.';
+        return;
+      }
+      loginForm.reset();
+      ownerId = data.user.id;
+      await loadSchedule({ initial: true });
+    } catch {
+      accountStatus.textContent = '로그인에 연결할 수 없습니다. 잠시 후 다시 시도하세요.';
+    } finally {
+      busy = false;
+      button.disabled = false;
+      updateControls();
+    }
+  });
+
+  byId('refresh').addEventListener('click', () => {
+    if (unsaved && !window.confirm('저장되지 않은 편집을 닫고 최신 근무표를 불러올까요?')) return;
+    void loadSchedule();
+  });
+  byId('migrate').addEventListener('click', () => {
+    if (localMode || busy || unsaved || revision !== null || !legacy) return;
+    if (!window.confirm('이 브라우저에 저장된 직원과 모든 주차의 근무표를 현재 계정으로 복사할까요?')) return;
+    state = structuredClone(legacy);
+    showSchedule();
+    void save();
+  });
+  byId('logout').addEventListener('click', async () => {
+    if (unsaved && !window.confirm('저장되지 않은 편집을 닫고 로그아웃할까요?')) return;
+    busy = true;
+    updateControls();
+    try {
+      const { error } = await client.auth.signOut({ scope: 'local' });
+      if (error) throw error;
+      ownerId = undefined;
+      state = legacy ? structuredClone(legacy) : blankSchedule();
+      revision = null;
+      localMode = true;
+      unsaved = false;
+      accountStatus.textContent = '로그아웃했습니다.';
+      byId('status').textContent = '이 기기의 근무표를 사용하고 있습니다.';
+    } catch {
+      accountStatus.textContent = '로그아웃하지 못했습니다. 다시 시도하세요.';
+    } finally {
+      busy = false;
+      showSchedule();
+    }
+  });
 
   function addDays(date, count) {
     const result = new Date(date);
@@ -210,6 +414,7 @@
           select.add(new Option(shift.name, shift.id));
         }
         select.value = state.assignments[key] || '';
+        select.disabled = busy || unsaved;
         select.classList.toggle('assigned', Boolean(select.value));
         select.addEventListener('change', () => {
           if (select.value) state.assignments[key] = select.value;
@@ -247,7 +452,7 @@
           save();
           renderList();
           renderTable();
-          input.focus();
+          updateControls();
         });
         chip.append(remove);
         list.append(chip);
@@ -268,10 +473,11 @@
       save();
       renderList();
       renderTable();
-      input.focus();
+      updateControls();
     });
     input.addEventListener('input', () => input.setCustomValidity(''));
     renderList();
+    return renderList;
   }
 
   function csvCell(value) {
@@ -299,9 +505,12 @@
   byId('next').addEventListener('click', () => { week = addDays(week, 7); renderTable(); });
   byId('today').addEventListener('click', () => { week = monday(new Date()); renderTable(); });
 
-  setupList('employee', 'employees', '직원', id => Object.keys(state.assignments).some(key => key.startsWith(id + '/')));
-  setupList('shift', 'shifts', '근무 유형', id => Object.values(state.assignments).includes(id));
-  renderTable();
+  const renderLists = [
+    setupList('employee', 'employees', '직원', id => Object.keys(state.assignments).some(key => key.startsWith(id + '/'))),
+    setupList('shift', 'shifts', '근무 유형', id => Object.values(state.assignments).includes(id))
+  ];
+  showSchedule();
+  void connect();
 </script>
 </body>
 </html>
