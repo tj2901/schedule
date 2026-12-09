@@ -41,6 +41,8 @@
   select { width: 100%; padding: 5px; background: #f6f8f6; }
   select.assigned { background: #e2f0e7; border-color: #bad7c5; font-weight: 600; }
   .empty { padding: 28px 16px; color: #496057; }
+  .share-link { flex: 1; min-width: 180px; }
+  #share-panel { margin-top: 16px; }
   .settings { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px; }
   .form-row { margin-top: 12px; }
   .form-row input { flex: 1; min-width: 120px; }
@@ -60,11 +62,11 @@
 <body>
 <header>
   <h1>직원 근무표</h1>
-  <p>요일별 근무를 배정하고 주간 근무표를 CSV로 내려받으세요.</p>
+  <p id="subtitle">근무표를 수정하려면 관리자 계정으로 로그인하세요.</p>
 </header>
 <main>
   <section class="card account" aria-labelledby="account-title">
-    <h2 id="account-title">근무표 계정</h2>
+    <h2 id="account-title">관리자 로그인</h2>
     <form id="login" class="form-row" hidden>
       <input type="email" name="email" aria-label="이메일" placeholder="이메일" autocomplete="username" required>
       <input type="password" name="password" aria-label="비밀번호" placeholder="비밀번호" autocomplete="current-password" required>
@@ -72,8 +74,19 @@
     </form>
     <div id="account-controls" class="form-row" hidden>
       <button type="button" id="refresh">최신 근무표 불러오기</button>
+      <button type="button" id="share">직원 조회 링크 관리</button>
       <button type="button" id="migrate" hidden>이 브라우저의 기존 근무표 가져오기</button>
       <button type="button" id="logout">로그아웃</button>
+    </div>
+    <div id="share-panel" hidden>
+      <p>이 링크를 받은 사람은 로그인 없이 직원 이름과 근무표를 볼 수 있습니다.</p>
+      <div class="form-row">
+        <button type="button" id="enable-sharing" class="primary">조회 링크 만들기</button>
+        <input id="staff-link" class="share-link" aria-label="직원 조회 링크" readonly hidden>
+        <button type="button" id="copy-link" hidden>링크 복사</button>
+        <button type="button" id="disable-sharing" hidden>조회 링크 끄기</button>
+      </div>
+      <p id="share-status" role="status"></p>
     </div>
     <p id="account-status" role="status">계정 연결을 확인하고 있습니다.</p>
   </section>
@@ -85,6 +98,7 @@
         <button type="button" id="previous">이전 주</button>
         <button type="button" id="today">이번 주</button>
         <button type="button" id="next">다음 주</button>
+        <button type="button" id="viewer-refresh" hidden>새로고침</button>
         <button type="button" id="export" class="primary">CSV 다운로드</button>
       </div>
     </div>
@@ -94,9 +108,9 @@
         <tbody id="schedule"></tbody>
       </table>
     </div>
-    <p id="status" role="status">로그인 전에는 입력한 내용이 이 브라우저에 저장됩니다.</p>
+    <p id="status" role="status">계정에 저장된 근무표를 불러왔습니다.</p>
   </section>
-  <div class="settings">
+  <div class="settings" id="settings">
     <section class="card" aria-labelledby="employee-title">
       <h2 id="employee-title">직원</h2>
       <form id="employee-form" class="form-row">
@@ -149,39 +163,142 @@
     return null;
   }
 
-  let legacy = readLegacySchedule();
-  let state = legacy ? structuredClone(legacy) : blankSchedule();
-  let localMode = true;
+  const params = new URLSearchParams(location.hash.slice(1));
+  const isViewer = params.has('view');
+  const viewerToken = params.get('view');
+  const legacy = isViewer ? null : readLegacySchedule();
+  let state = blankSchedule();
+  let shareToken = null;
   let client;
   let ownerId;
   let revision = null;
   let busy = false;
   let unsaved = false;
-  let ready = true;
+  let ready = false;
   const loginForm = byId('login');
   const accountStatus = byId('account-status');
 
   function updateControls() {
+    const canEdit = !isViewer && Boolean(ownerId) && ready && !busy && !unsaved;
     byId('workspace').hidden = !ready;
-    byId('account-controls').hidden = !ownerId;
-    loginForm.hidden = !client || Boolean(ownerId);
+    byId('account-controls').hidden = !ownerId || isViewer;
+    loginForm.hidden = !client || Boolean(ownerId) || isViewer;
     loginForm.querySelector('button').disabled = busy;
-    byId('migrate').hidden = localMode || !ready || !legacy || revision !== null || unsaved;
+    byId('migrate').hidden = !ready || !legacy || revision !== null || unsaved;
+    byId('settings').hidden = isViewer;
+    byId('export').hidden = isViewer;
+    byId('viewer-refresh').hidden = !isViewer;
+    byId('viewer-refresh').disabled = busy;
     for (const input of document.querySelectorAll(
       '#workspace form input, #workspace form button, .chips button, #schedule select'
     )) {
-      input.disabled = busy || unsaved;
+      input.disabled = !canEdit;
     }
     for (const id of ['refresh', 'migrate', 'logout']) byId(id).disabled = busy;
+    byId('share').disabled = busy || !ready || revision === null || unsaved;
+    byId('enable-sharing').disabled = !canEdit || revision === null;
+    byId('disable-sharing').disabled = !canEdit;
   }
 
+  function renderShareLink() {
+    const input = byId('staff-link');
+    const link = new URL(location.href);
+    link.search = '';
+    link.hash = shareToken ? 'view=' + shareToken : '';
+    input.value = shareToken ? link.href : '';
+    input.hidden = !shareToken;
+    byId('copy-link').hidden = !shareToken;
+    byId('disable-sharing').hidden = !shareToken;
+    byId('enable-sharing').hidden = Boolean(shareToken);
+  }
+
+  async function manageSharing(action) {
+    if (busy || isViewer || !ownerId || !ready || revision === null || unsaved) return;
+    busy = true;
+    updateControls();
+    const status = byId('share-status');
+    status.textContent = '조회 링크를 확인하고 있습니다.';
+    try {
+      const table = client.from('staff_schedules');
+      const token = action === 'enable' ? crypto.randomUUID() : null;
+      const request = action === 'read'
+        ? table
+        : table.update({ staff_view_token: token }).eq('owner_id', ownerId);
+      const select = request.select('staff_view_token');
+      const result = action === 'read' ? select.eq('owner_id', ownerId) : select;
+      const { data, error } = await result.single();
+      if (error) throw error;
+      shareToken = data.staff_view_token;
+      status.textContent = shareToken ? '조회 링크가 켜져 있습니다.' : '조회 링크가 꺼져 있습니다.';
+    } catch (error) {
+      status.textContent = ['42703', 'PGRST204'].includes(error?.code)
+        ? 'Supabase에서 직원 조회 링크 기능을 먼저 설정하세요.'
+        : '조회 링크를 확인하지 못했습니다. 다시 시도하세요.';
+    } finally {
+      busy = false;
+      renderShareLink();
+      updateControls();
+    }
+  }
+
+  async function loadSharedSchedule() {
+    if (busy) return;
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(viewerToken || '')) {
+      accountStatus.textContent = '조회 링크가 올바르지 않습니다. 관리자에게 새 링크를 요청하세요.';
+      return;
+    }
+    busy = true;
+    updateControls();
+    accountStatus.textContent = '근무표를 불러오고 있습니다.';
+    try {
+      const { data, error } = await client.rpc('read_shared_staff_schedule', { view_token: viewerToken });
+      if (error) throw error;
+      state = data || blankSchedule();
+      ready = Boolean(data);
+      accountStatus.textContent = ready
+        ? '직원용 조회 화면입니다.'
+        : '조회 링크가 만료되었습니다. 관리자에게 새 링크를 요청하세요.';
+      byId('status').textContent = '다른 기기에서 변경한 근무표는 새로고침하면 볼 수 있습니다.';
+    } catch {
+      ready = false;
+      state = blankSchedule();
+      accountStatus.textContent = '근무표를 불러올 수 없습니다. 관리자에게 조회 링크를 확인해 주세요.';
+    } finally {
+      busy = false;
+      showSchedule();
+    }
+  }
+
+  byId('share').addEventListener('click', () => {
+    const panel = byId('share-panel');
+    panel.hidden = !panel.hidden;
+    if (!panel.hidden) void manageSharing('read');
+  });
+  byId('enable-sharing').addEventListener('click', () => void manageSharing('enable'));
+  byId('disable-sharing').addEventListener('click', () => {
+    if (window.confirm('조회 링크를 끄면 기존 링크로 근무표를 볼 수 없습니다. 끌까요?')) {
+      void manageSharing('disable');
+    }
+  });
+  byId('copy-link').addEventListener('click', async () => {
+    const link = byId('staff-link');
+    try {
+      await navigator.clipboard.writeText(link.value);
+      byId('share-status').textContent = '직원 조회 링크를 복사했습니다.';
+    } catch {
+      link.select();
+      byId('share-status').textContent = '선택된 링크를 복사하세요.';
+    }
+  });
+  byId('viewer-refresh').addEventListener('click', () => void loadSharedSchedule());
+
   function showSchedule() {
-    renderLists.forEach(render => render());
+    if (!isViewer) renderLists.forEach(render => render());
     renderTable();
     updateControls();
   }
 
-  async function loadSchedule({ initial = false } = {}) {
+  async function loadSchedule() {
     busy = true;
     updateControls();
     accountStatus.textContent = '근무표를 불러오고 있습니다.';
@@ -190,7 +307,6 @@
         .select('schedule, revision').eq('owner_id', ownerId).maybeSingle();
       if (error) throw error;
       state = data?.schedule || blankSchedule();
-      localMode = false;
       revision = data?.revision ?? null;
       unsaved = false;
       ready = true;
@@ -199,7 +315,6 @@
         ? '계정에 저장된 근무표를 불러왔습니다.'
         : '새 근무표를 작성할 수 있습니다.';
     } catch {
-      if (initial) byId('status').textContent = '이 기기의 근무표를 사용하고 있습니다.';
       accountStatus.textContent = '근무표를 불러오지 못했습니다. 최신 근무표 불러오기를 다시 눌러주세요.';
     } finally {
       busy = false;
@@ -208,16 +323,7 @@
   }
 
   async function save() {
-    if (localMode) {
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(state));
-        legacy = structuredClone(state);
-        byId('status').textContent = '이 브라우저에 저장했습니다.';
-      } catch {
-        byId('status').textContent = '브라우저에 저장할 수 없습니다. 페이지를 닫기 전에 CSV로 내려받으세요.';
-      }
-      return;
-    }
+    if (isViewer || !ownerId || !ready || busy || unsaved) return;
     busy = true;
     updateControls();
     byId('status').textContent = '계정에 저장하고 있습니다.';
@@ -258,12 +364,20 @@
       return;
     }
     try {
-      client = window.supabase.createClient(PROJECT_URL, PUBLISHABLE_KEY);
+      client = isViewer
+        ? window.supabase.createClient(PROJECT_URL, PUBLISHABLE_KEY, {
+          auth: { persistSession: false, detectSessionInUrl: false, autoRefreshToken: false }
+        })
+        : window.supabase.createClient(PROJECT_URL, PUBLISHABLE_KEY);
+      if (isViewer) {
+        await loadSharedSchedule();
+        return;
+      }
       const { data } = await client.auth.getSession();
       ownerId = data.session?.user.id;
-      if (ownerId) await loadSchedule({ initial: true });
+      if (ownerId) await loadSchedule();
       else {
-        accountStatus.textContent = '다른 기기에서도 같은 계정으로 로그인하세요.';
+        accountStatus.textContent = '직원은 관리자에게 받은 조회 링크를 열어 주세요.';
         updateControls();
       }
     } catch {
@@ -289,7 +403,7 @@
       }
       loginForm.reset();
       ownerId = data.user.id;
-      await loadSchedule({ initial: true });
+      await loadSchedule();
     } catch {
       accountStatus.textContent = '로그인에 연결할 수 없습니다. 잠시 후 다시 시도하세요.';
     } finally {
@@ -304,7 +418,7 @@
     void loadSchedule();
   });
   byId('migrate').addEventListener('click', () => {
-    if (localMode || busy || unsaved || revision !== null || !legacy) return;
+    if (!ownerId || !ready || busy || unsaved || revision !== null || !legacy) return;
     if (!window.confirm('이 브라우저에 저장된 직원과 모든 주차의 근무표를 현재 계정으로 복사할까요?')) return;
     state = structuredClone(legacy);
     showSchedule();
@@ -318,12 +432,14 @@
       const { error } = await client.auth.signOut({ scope: 'local' });
       if (error) throw error;
       ownerId = undefined;
-      state = legacy ? structuredClone(legacy) : blankSchedule();
+      state = blankSchedule();
       revision = null;
-      localMode = true;
+      ready = false;
+      shareToken = null;
+      byId('staff-link').value = '';
+      byId('share-panel').hidden = true;
       unsaved = false;
       accountStatus.textContent = '로그아웃했습니다.';
-      byId('status').textContent = '이 기기의 근무표를 사용하고 있습니다.';
     } catch {
       accountStatus.textContent = '로그아웃하지 못했습니다. 다시 시도하세요.';
     } finally {
@@ -391,7 +507,8 @@
     const body = byId('schedule');
     body.replaceChildren();
     if (!state.employees.length) {
-      const cell = element('td', '아래에서 직원을 추가하면 근무를 배정할 수 있어요.');
+      const message = isViewer ? '등록된 직원이 없습니다.' : '아래에서 직원을 추가하면 근무를 배정할 수 있어요.';
+      const cell = element('td', message);
       cell.colSpan = 8;
       cell.className = 'empty';
       const row = element('tr');
@@ -400,6 +517,7 @@
       return;
     }
 
+    const shiftNames = isViewer ? new Map(state.shifts.map(shift => [shift.id, shift.name])) : null;
     for (const employee of state.employees) {
       const row = element('tr');
       const name = element('th', employee.name);
@@ -407,6 +525,10 @@
       row.append(name);
       for (const date of dates) {
         const key = employee.id + '/' + dateKey(date);
+        if (isViewer) {
+          row.append(element('td', shiftNames.get(state.assignments[key]) || '미배정'));
+          continue;
+        }
         const select = element('select');
         select.setAttribute('aria-label', employee.name + ' ' + dateKey(date) + ' 근무');
         select.add(new Option('미배정', ''));
@@ -509,6 +631,10 @@
     setupList('employee', 'employees', '직원', id => Object.keys(state.assignments).some(key => key.startsWith(id + '/'))),
     setupList('shift', 'shifts', '근무 유형', id => Object.values(state.assignments).includes(id))
   ];
+  if (isViewer) {
+    byId('account-title').textContent = '직원 조회';
+    byId('subtitle').textContent = '주차를 선택해 근무표를 확인하세요.';
+  }
   showSchedule();
   void connect();
 </script>
